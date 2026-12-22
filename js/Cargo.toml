@@ -1,0 +1,34 @@
+[package]
+name = "js"
+version = "0.1.0"
+edition = "2021"
+description = "ECMAScript engine: parser, register bytecode compiler, interpreter and mark-sweep GC"
+
+[lib]
+name = "js"
+
+[[bin]]
+name = "jsrun"
+path = "src/main.rs"
+
+[dependencies]
+libc = "0.2"
+num-bigint = "0.4"
+num-traits = "0.2"
+num-integer = "0.1"
+unicode-normalization = "0.1"
+unicode-ident = "1"
+cranelift-codegen = { version = "0.138.2", default-features = false, features = ["std", "host-arch"] }
+cranelift-frontend = "0.138.2"
+cranelift-native = "0.138.2"
+jiff-tzdb = "1"
+wasmparser = { version = "0.264", default-features = false, features = ["std", "validate", "features", "simd"] }
+
+[dev-dependencies]
+wast = "264.0.0"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+zstd-safe = { version = "7", default-features = false }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Diagnostics_Debug", "Win32_System_Memory", "Win32_System_SystemInformation", "Win32_System_Threading"] }

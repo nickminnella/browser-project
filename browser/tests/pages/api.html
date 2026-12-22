@@ -1,0 +1,53 @@
+<!doctype html><title>T1</title><style>#a{width:100px;color:red}</style><div id=a class="x y">hi</div><form id=f><input name=q value=1><select name=s><option value=a>A<option selected>B</select></form>
+<script>
+const R=[];const t=(n,f)=>{try{let r=f();R.push((r===true?'ok   ':'FAIL ')+n+(r===true?'':' -> '+String(r)))}catch(e){R.push('THROW '+n+' '+e+(e.stack||'').slice(0,200))}};
+const a=document.getElementById('a');
+t('text',()=>a.textContent==='hi');t('proto',()=>a instanceof HTMLDivElement&&a instanceof Element&&a instanceof Node&&a instanceof EventTarget);
+t('tostr',()=>Object.prototype.toString.call(a)==='[object HTMLDivElement]');
+t('qs',()=>document.querySelector('.x.y')===a);
+t('classList',()=>{a.classList.add('z');a.classList.toggle('x');return a.className==='y z'});
+t('style',()=>{a.style.marginTop='5px';return getComputedStyle(a).marginTop==='5px'&&a.getAttribute('style')==='margin-top: 5px;'});
+t('computed color',()=>getComputedStyle(a).color==='rgb(255, 0, 0)');
+t('offset',()=>a.offsetWidth===100);
+t('rect',()=>a.getBoundingClientRect().width===100);
+t('innerHTML',()=>{const d=document.createElement('div');d.innerHTML='<p>1</p><p>2</p>';return d.children.length===2&&d.lastChild.outerHTML==='<p>2</p>'});
+t('append',()=>{const s=document.createElement('span');s.append('x',document.createElement('b'));a.append(s);return a.innerHTML==='hi<span>x<b></b></span>'});
+t('dataset',()=>{a.dataset.fooBar='1';return a.getAttribute('data-foo-bar')==='1'&&a.dataset.fooBar==='1'});
+t('event',()=>{let n=[];document.body.addEventListener('zap',e=>n.push(e.target.id+e.eventPhase+e.detail),true);a.addEventListener('zap',e=>n.push('t'));a.dispatchEvent(new CustomEvent('zap',{bubbles:true,detail:7}));return n.join()==='a17,t'||n.join()});
+t('click',()=>{let n=0;a.onclick=()=>n++;a.click();return n===1});
+t('form',()=>f.q.value==='1'&&f.s.value==='B'&&[...new FormData(f)].join('|')==='q,1|s,B');
+t('url',()=>new URL('../x?y=1#z','http://a.b/c/d/').href==='http://a.b/c/x?y=1#z'&&new URLSearchParams('a=1&a=2').getAll('a').length===2);
+t('mut',()=>typeof MutationObserver==='function'&&typeof IntersectionObserver==='function'&&typeof ResizeObserver==='function');
+t('storage',()=>{localStorage.k='v';return localStorage.getItem('k')==='v'&&localStorage.length===1});
+t('history',()=>{history.pushState({a:1},'','#x');return history.state.a===1&&location.hash==='#x'});
+t('canvas',()=>{const c=document.createElement('canvas');c.width=c.height=10;const g=c.getContext('2d');g.fillStyle='#f00';g.fillRect(0,0,5,5);const d=g.getImageData(1,1,1,1).data;return d[0]===255&&d[3]===255&&c.toDataURL().startsWith('data:image/png')});
+t('range',()=>{const r=document.createRange();r.selectNodeContents(a);return r.toString()==='hix'});
+t('tree',()=>{const w=document.createTreeWalker(document.body,NodeFilter.SHOW_TEXT);let n=0;while(w.nextNode())n++;return n>2});
+t('dp',()=>new DOMParser().parseFromString('<p>q','text/html').body.innerHTML==='<p>q</p>');
+t('tpl',()=>{const e=document.createElement('template');e.innerHTML='<tr><td>1';return e.content.firstChild.nodeName==='TR'});
+t('custom',()=>{let n='';class X extends HTMLElement{constructor(){super();this.attachShadow({mode:'open'}).innerHTML='<slot></slot>'}connectedCallback(){n+='c'}static observedAttributes=['q'];attributeChangedCallback(k,o,v){n+=k+v}};customElements.define('x-x',X);const e=document.createElement('x-x');e.setAttribute('q','1');document.body.append(e);return n==='q1c'&&e.shadowRoot.innerHTML==='<slot></slot>'||n});
+t('css',()=>CSS.supports('display','grid')&&document.styleSheets[0].cssRules[0].selectorText==='#a');
+t('mm',()=>matchMedia('(min-width:1px)').matches);
+t('ta',()=>new TextDecoder().decode(new TextEncoder().encode('é'))==='é'&&atob(btoa('x'))==='x');
+t('structuredClone',()=>structuredClone(new Map([[1,{a:new Date(0)}]])).get(1).a.getTime()===0);
+t('nav',()=>typeof navigator.userAgent==='string'&&navigator.languages.length>0);
+document.title='done';
+const as=(n,p)=>Promise.race([p,new Promise((_,r)=>setTimeout(()=>r('timeout'),3000))]).then(r=>R.push((r===true?'ok   ':'FAIL ')+n+(r===true?'':' -> '+String(r))),e=>R.push('THROW '+n+' '+e+' '+(e.stack||'').slice(0,200)));
+window.done=Promise.all([
+ as('raf',new Promise(r=>requestAnimationFrame(x=>r(typeof x==='number')))),
+ as('mutation',new Promise(r=>{new MutationObserver(m=>r(m[0].attributeName==='foo'||m[0].attributeName)).observe(a,{attributes:true});a.setAttribute('foo','1')})),
+ as('fetch data',fetch('data:text/plain,hello').then(r=>r.text()).then(x=>x==='hello')),
+ as('blob',(async()=>{const u=URL.createObjectURL(new Blob(['abc'],{type:'text/plain'}));const r=await fetch(u);return await r.text()==='abc'&&r.headers.get('content-type')==='text/plain'})()),
+ as('digest',crypto.subtle.digest('SHA-256',new Uint8Array(0)).then(b=>new Uint8Array(b)[0]===0xe3)),
+ as('worker',new Promise(r=>{const w=new Worker(URL.createObjectURL(new Blob(['onmessage=e=>postMessage(e.data*2)'])));w.onmessage=e=>r(e.data===42);w.onerror=e=>r('err '+e.message);w.postMessage(21)})),
+ as('idb',new Promise((r,j)=>{const q=indexedDB.open('d',1);q.onupgradeneeded=()=>q.result.createObjectStore('s',{keyPath:'id'});q.onerror=()=>j(q.error);q.onsuccess=()=>{const tx=q.result.transaction('s','readwrite');tx.objectStore('s').put({id:1,v:'x'});tx.oncomplete=()=>{const g=q.result.transaction('s').objectStore('s').get(1);g.onsuccess=()=>r(g.result.v==='x')}}})),
+ as('io',new Promise(r=>new IntersectionObserver(e=>r(e[0].isIntersecting)).observe(a))),
+ as('ro',new Promise(r=>new ResizeObserver(e=>r(e[0].contentRect.width===100)).observe(a))),
+ as('msgchan',new Promise(r=>{const c=new MessageChannel;c.port1.onmessage=e=>r(e.data.x===1);c.port2.postMessage({x:1})})),
+ as('stream',(async()=>{const s=new ReadableStream({start(c){c.enqueue('a');c.enqueue('b');c.close()}});let o='';for await(const x of s)o+=x;return o==='ab'})()),
+ as('import',import('data:text/javascript,export default 5').then(m=>m.default===5)),
+ as('animate',new Promise(r=>{const n=a.animate([{opacity:0},{opacity:1}],50);n.onfinish=()=>r(true)})),
+ as('load',new Promise(r=>addEventListener('load',()=>r(document.readyState==='complete')))),
+ as('xhr',new Promise(r=>{const x=new XMLHttpRequest;x.open('GET','data:,hey');x.onload=()=>r(x.responseText==='hey');x.send()})),
+]).then(()=>R.join('\n'));
+</script>

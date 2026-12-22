@@ -1,0 +1,4 @@
+const W = $.wasm(), bytes = async r => { r = await r; if (!(r instanceof Response)) throw new TypeError('WebAssembly: an argument must be provided, which must be a Response or Promise<Response> object'); if (!r.ok) throw new TypeError('WebAssembly: HTTP status code is not ok'); if (!/^application\/wasm$/i.test(r.headers.get('content-type') ?? '')) throw new TypeError("WebAssembly: Response has unsupported MIME type, expected 'application/wasm'"); return r.arrayBuffer(); };
+const { compile, instantiate } = W;
+for (const f of [async function compileStreaming(r) { return compile(await bytes(r)); }, async function instantiateStreaming(r, i) { return instantiate(await bytes(r), i); }]) Object.defineProperty(W, f.name, { value: f, writable: true, configurable: true, enumerable: true });
+return { WebAssembly: W };

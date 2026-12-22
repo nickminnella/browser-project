@@ -1,0 +1,32 @@
+[workspace]
+members = ["js", "browser"]
+resolver = "2"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+# Unwinding, so that `catch_unwind` around the media decoders works.
+panic = "unwind"
+debug = false
+strip = true
+
+# Code that rarely runs is kept small, because every page of the program that is
+# touched counts as memory. The engine and the drawing code stay fast.
+[profile.release.package."*"]
+opt-level = "s"
+[profile.release.package.js]
+opt-level = 3
+[profile.release.package.browser]
+opt-level = 2
+
+[profile.fast]
+inherits = "release"
+lto = false
+codegen-units = 16
+strip = false
+debug = 1
+incremental = true
+
+[profile.fast.package.browser]
+opt-level = 1
