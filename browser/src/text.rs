@@ -1,6 +1,7 @@
 //! Fonts: discovery, matching, fallback and shaping. Font files are memory
 //! mapped, so only the pages that are touched cost memory.
 use crate::css::*;
+use crate::dom::QuickMap;
 use crate::raster::{Mat, Path};
 use rustybuzz::ttf_parser as tp;
 use std::cell::{Cell, RefCell};
@@ -24,6 +25,7 @@ pub struct Font {
     under: (f32, f32),
     /// Average and largest character width.
     pub avg: (f32, f32),
+    plans: RefCell<Vec<(rustybuzz::Direction, rustybuzz::Script, Rc<rustybuzz::ShapePlan>)>>,
 }
 struct Info {
     family: String,
@@ -62,12 +64,39 @@ struct Web {
     font: Rc<Font>,
     range: Vec<(u32, u32)>,
 }
+/// Shaped words by set of fonts and direction. When there are many, those not
+/// asked for lately go first.
+#[derive(Default)]
+struct Words {
+    new: QuickMap<(u32, bool), HashMap<Box<str>, Rc<Word>>>,
+    old: QuickMap<(u32, bool), HashMap<Box<str>, Rc<Word>>>,
+    /// How many are in `new`.
+    n: usize,
+}
+impl Words {
+    fn get(&mut self, k: (u32, bool), t: &str) -> Option<Rc<Word>> {
+        if let Some(w) = self.new.get(&k).and_then(|m| m.get(t)) {
+            return Some(w.clone());
+        }
+        let (t, w) = self.old.get_mut(&k)?.remove_entry(t)?;
+        self.put(k, t, w.clone());
+        Some(w)
+    }
+    fn put(&mut self, k: (u32, bool), t: Box<str>, w: Rc<Word>) {
+        if self.n >= 16384 {
+            self.old = std::mem::take(&mut self.new);
+            self.n = 0;
+        }
+        self.n += 1;
+        self.new.entry(k).or_default().insert(t, w);
+    }
+}
 #[derive(Default)]
 struct Db {
     infos: Option<Vec<Info>>,
     open: HashMap<(Rc<std::path::Path>, u32, u16), Rc<Font>>,
     sets: HashMap<(String, u32, bool), Rc<Set>>,
-    words: HashMap<(u32, bool, Box<str>), Rc<Word>>,
+    words: Words,
     web: Vec<Web>,
     next: u32,
     last: Option<(usize, u32, bool, Rc<Set>)>,
@@ -114,6 +143,7 @@ fn load(b: Bytes, ix: u32, weight: f32) -> Option<Font> {
         color,
         under: um,
         avg,
+        plans: Default::default(),
         face,
         _data: b,
     })
@@ -260,7 +290,7 @@ pub fn add_web(family: &str, weight: (f32, f32), italic: bool, data: Vec<u8>, ra
         let mut d = d.borrow_mut();
         d.web.push(Web { family: family.to_ascii_lowercase(), weight, italic, font: Rc::new(f), range });
         d.sets.clear();
-        d.words.clear();
+        d.words = Words::default();
         d.last = None;
     });
     true
@@ -271,7 +301,7 @@ pub fn clear_web() {
         if !d.web.is_empty() {
             d.web.clear();
             d.sets.clear();
-            d.words.clear();
+            d.words = Words::default();
             d.last = None;
         }
     });
@@ -284,7 +314,7 @@ pub fn wanted() -> std::collections::HashSet<String> {
 pub fn trim() {
     DB.with(|d| {
         let mut d = d.borrow_mut();
-        d.words = HashMap::new();
+        d.words = Words::default();
     });
 }
 /// The fonts a style asks for.
@@ -466,6 +496,17 @@ impl Set {
     }
 }
 impl Font {
+    /// How to shape text of a script. Working that out takes longer than most
+    /// words do.
+    fn plan(&self, dir: rustybuzz::Direction, script: rustybuzz::Script) -> Rc<rustybuzz::ShapePlan> {
+        let mut l = self.plans.borrow_mut();
+        if let Some(p) = l.iter().find(|p| p.0 == dir && p.1 == script) {
+            return p.2.clone();
+        }
+        let p = Rc::new(rustybuzz::ShapePlan::new(&self.face, dir, Some(script), None, &[]));
+        l.push((dir, script, p.clone()));
+        p
+    }
     pub fn has(&self, c: char) -> bool {
         self.face.glyph_index(c).is_some_and(|g| g.0 != 0)
     }
@@ -560,10 +601,9 @@ impl Font {
 pub fn shape(set: &Rc<Set>, t: &str, rtl: bool) -> Rc<Word> {
     DB.with(|d| {
         let mut d = d.borrow_mut();
-        // The lookup borrows the text through a temporary box only on a miss.
-        let key = (set.id, rtl, Box::<str>::from(t));
-        if let Some(w) = d.words.get(&key) {
-            return w.clone();
+        let key = (set.id, rtl);
+        if let Some(w) = d.words.get(key, t) {
+            return w;
         }
         let mut w = Word { w: 0.0, n: 0, glyphs: vec![] };
         let cs: Vec<(usize, char)> = t.char_indices().collect();
@@ -603,7 +643,7 @@ pub fn shape(set: &Rc<Set>, t: &str, rtl: bool) -> Rc<Word> {
                 if rtl {
                     buf.set_direction(rustybuzz::Direction::RightToLeft);
                 }
-                let out = rustybuzz::shape(&font.face, &[], buf);
+                let out = rustybuzz::shape_with_plan(&font.face, &font.plan(buf.direction(), buf.script()), buf);
                 let mut x = w.w;
                 for (g, p) in out.glyph_infos().iter().zip(out.glyph_positions()) {
                     let c = t[a + g.cluster as usize..].chars().next().unwrap_or(' ');
@@ -625,11 +665,8 @@ pub fn shape(set: &Rc<Set>, t: &str, rtl: bool) -> Rc<Word> {
             }
         }
         w.glyphs.shrink_to_fit();
-        if d.words.len() > 4096 {
-            d.words.clear();
-        }
         let w = Rc::new(w);
-        d.words.insert(key, w.clone());
+        d.words.put(key, t.into(), w.clone());
         w
     })
 }

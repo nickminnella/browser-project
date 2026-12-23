@@ -1706,6 +1706,9 @@ fn from(d: &Dom, i: Id, s: &Sel, k: usize, scope: Id) -> bool {
     }
 }
 fn index(d: &Dom, i: Id, last: bool, ty: bool, of: Option<&[Sel]>) -> i32 {
+    if of.is_none() {
+        return d.place(i, last, ty);
+    }
     let t = d.elem(i).unwrap().tag;
     let mut n = 1;
     let mut p = i;
@@ -1720,6 +1723,21 @@ fn index(d: &Dom, i: Id, last: bool, ty: bool, of: Option<&[Sel]>) -> i32 {
             }
         }
     }
+}
+/// Whether no sibling (of the same type) comes before an element, or after it.
+fn at_end(d: &Dom, i: Id, last: bool, ty: bool) -> bool {
+    let t = d.elem(i).unwrap().tag;
+    let mut p = i;
+    for _ in 0..12 {
+        p = if last { d.n(p).next } else { d.n(p).prev };
+        if p == 0 {
+            return true;
+        }
+        if d.elem(p).is_some_and(|e| !ty || e.tag == t) {
+            return false;
+        }
+    }
+    d.place(i, last, ty) == 1
 }
 /// Whether a control satisfies its constraints, in the simple cases.
 pub fn valid(d: &Dom, i: Id) -> bool {
@@ -1753,10 +1771,10 @@ fn simple(d: &Dom, i: Id, x: &Sm, scope: Id) -> bool {
     let e = d.elem(i).unwrap();
     match x {
         Sm::Tag(n) => e.tag == *n,
-        Sm::Id(n) => d.attr(i, "id") == Some(n.s()),
+        Sm::Id(n) => d.attr_n(i, Name::ID) == Some(n.s()),
         Sm::Class(n) => {
             let s = n.s();
-            d.attr(i, "class").is_some_and(|c| c.len() >= s.len() && c.split_ascii_whitespace().any(|x| x == s))
+            d.attr_n(i, Name::CLASS).is_some_and(|c| c.len() >= s.len() && c.split_ascii_whitespace().any(|x| x == s))
         }
         Sm::Attr(n, op, v, ci) => {
             let Some(a) = d.attr_n(i, *n) else { return false };
@@ -1851,12 +1869,12 @@ fn simple(d: &Dom, i: Id, x: &Sm, scope: Id) -> bool {
                 }
             }
             Ps::Host => i == scope,
-            Ps::FirstChild => index(d, i, false, false, None) == 1,
-            Ps::LastChild => index(d, i, true, false, None) == 1,
-            Ps::OnlyChild => index(d, i, false, false, None) == 1 && index(d, i, true, false, None) == 1,
-            Ps::FirstType => index(d, i, false, true, None) == 1,
-            Ps::LastType => index(d, i, true, true, None) == 1,
-            Ps::OnlyType => index(d, i, false, true, None) == 1 && index(d, i, true, true, None) == 1,
+            Ps::FirstChild => at_end(d, i, false, false),
+            Ps::LastChild => at_end(d, i, true, false),
+            Ps::OnlyChild => at_end(d, i, false, false) && at_end(d, i, true, false),
+            Ps::FirstType => at_end(d, i, false, true),
+            Ps::LastType => at_end(d, i, true, true),
+            Ps::OnlyType => at_end(d, i, false, true) && at_end(d, i, true, true),
             Ps::Empty => d.kids(i).all(|k| match &d.n(k).data {
                 crate::dom::Data::Comment(_) => true,
                 crate::dom::Data::Text(t) => t.is_empty(),

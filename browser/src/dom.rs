@@ -3,7 +3,40 @@ use crate::css::Style;
 use js::value::Obj;
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hasher};
 use std::rc::Rc;
+
+/// A quick hash for keys that pages cannot choose freely: numbers of names and
+/// nodes, and addresses.
+#[derive(Default, Clone, Copy)]
+pub struct Quick(u64);
+impl Quick {
+    #[inline]
+    fn mix(&mut self, v: u64) {
+        self.0 = (self.0.rotate_left(5) ^ v).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+}
+impl Hasher for Quick {
+    fn write(&mut self, b: &[u8]) {
+        b.iter().for_each(|b| self.mix(*b as u64));
+    }
+    fn write_u8(&mut self, v: u8) {
+        self.mix(v as u64);
+    }
+    fn write_u32(&mut self, v: u32) {
+        self.mix(v as u64);
+    }
+    fn write_u64(&mut self, v: u64) {
+        self.mix(v);
+    }
+    fn write_usize(&mut self, v: usize) {
+        self.mix(v as u64);
+    }
+    fn finish(&self) -> u64 {
+        self.0 ^ self.0 >> 32
+    }
+}
+pub type QuickMap<K, V> = HashMap<K, V, BuildHasherDefault<Quick>>;
 
 /// An interned lower-case-preserving name (tag, attribute, class, CSS ident).
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -14,8 +47,16 @@ struct Interner {
     /// Names of elements the page reacts to when they appear, change or leave.
     live: Vec<bool>,
 }
-thread_local! { static NAMES: RefCell<Interner> = RefCell::new(Interner { map: HashMap::new(), list: vec![], live: vec![] }); }
+thread_local! { static NAMES: RefCell<Interner> = RefCell::new(Interner {
+    map: [("id", 0), ("class", 1), ("style", 2)].into(),
+    list: vec!["id", "class", "style"],
+    live: vec![false, false, true],
+}); }
 impl Name {
+    // These come first in every list of names; see `NAMES`.
+    pub const ID: Name = Name(0);
+    pub const CLASS: Name = Name(1);
+    pub const STYLE: Name = Name(2);
     pub fn new(s: &str) -> Name {
         NAMES.with(|n| {
             let mut n = n.borrow_mut();
@@ -141,9 +182,12 @@ pub struct Dom {
     pub focus_ring: bool,
     pub hover: Id,
     pub active: Id,
-    pub ids: HashMap<Name, Id>,
-    ids_version: u64,
+    /// Every element that has an id, and perhaps some that had it once.
+    ids: QuickMap<Name, Vec<Id>>,
     pub quirks: bool,
+    /// Places among siblings: from the start, the same counting only elements
+    /// of that type, and both from the end. Holds for one version.
+    places: RefCell<(u64, QuickMap<Id, [u32; 4]>)>,
     pub target: Option<String>,
     /// Mutation records for observers, only collected when one exists.
     pub observed: bool,
@@ -197,8 +241,8 @@ impl Dom {
             focus_ring: false,
             hover: NONE,
             active: NONE,
-            ids: HashMap::new(),
-            ids_version: 0,
+            ids: Default::default(),
+            places: Default::default(),
             quirks: false,
             target: None,
             observed: false,
@@ -251,7 +295,11 @@ impl Dom {
         self.create_ns(Name::new(tag), Ns::Html, vec![])
     }
     pub fn create_ns(&mut self, tag: Name, ns: Ns, attrs: Vec<(Name, Box<str>)>) -> Id {
+        let id = attrs.iter().find(|a| a.0 == Name::ID).map(|a| Name::new(&a.1));
         let i = self.alloc(Data::Element(Box::new(Elem { tag, ns, attrs, style: None, extra: None })));
+        if let Some(n) = id {
+            self.named(n, i);
+        }
         if ns == Ns::Html && tag.s() == "template" {
             let c = self.alloc(Data::Fragment(i));
             self.extra(i).content = c;
@@ -273,8 +321,16 @@ impl Dom {
     pub fn attr(&self, i: Id, n: &str) -> Option<&str> {
         self.elem(i)?.attrs.iter().find(|a| a.0.s() == n).map(|a| &*a.1)
     }
+    #[inline]
     pub fn attr_n(&self, i: Id, n: Name) -> Option<&str> {
         self.elem(i)?.attrs.iter().find(|a| a.0 == n).map(|a| &*a.1)
+    }
+    /// An element got an id.
+    fn named(&mut self, n: Name, i: Id) {
+        let v = self.ids.entry(n).or_default();
+        if !v.contains(&i) {
+            v.push(i);
+        }
     }
     pub fn set_attr(&mut self, i: Id, n: &str, v: &str) {
         let n = Name::new(n);
@@ -300,6 +356,9 @@ impl Dom {
                 a.1 = v.into();
             }
             None => e.attrs.push((n, v.into())),
+        }
+        if n == Name::ID {
+            self.named(Name::new(v), i);
         }
         self.version += 1;
         self.style_version += 1;
@@ -527,6 +586,43 @@ impl Dom {
             });
         }
     }
+    /// The place of an element among its siblings, from 1.
+    pub fn place(&self, i: Id, last: bool, ty: bool) -> i32 {
+        let t = self.elem(i).unwrap().tag;
+        let (mut n, mut p) = (1, i);
+        for _ in 0..12 {
+            p = if last { self.n(p).next } else { self.n(p).prev };
+            if p == 0 {
+                return n;
+            }
+            n += self.elem(p).is_some_and(|e| !ty || e.tag == t) as i32;
+        }
+        // Counting again for each child of a long list takes too long.
+        let mut c = self.places.borrow_mut();
+        if c.0 != self.version {
+            c.1.clear();
+            c.0 = self.version;
+        }
+        let k = last as usize * 2 + ty as usize;
+        if let Some(v) = c.1.get(&i) {
+            return v[k] as i32;
+        }
+        let kids: Vec<(Id, Name)> = self.kids(self.n(i).parent).filter_map(|k| Some((k, self.elem(k)?.tag))).collect();
+        let mut types: QuickMap<Name, u32> = Default::default();
+        for (n, (i, t)) in kids.iter().enumerate() {
+            let m = types.entry(*t).or_default();
+            *m += 1;
+            c.1.insert(*i, [n as u32 + 1, *m, 0, 0]);
+        }
+        types.clear();
+        for (n, (i, t)) in kids.iter().rev().enumerate() {
+            let m = types.entry(*t).or_default();
+            *m += 1;
+            let v = c.1.get_mut(i).unwrap();
+            (v[2], v[3]) = (n as u32 + 1, *m);
+        }
+        c.1[&i][k] as i32
+    }
     pub fn append(&mut self, p: Id, i: Id) {
         self.insert(p, i, 0)
     }
@@ -543,6 +639,14 @@ impl Dom {
                 for k in [x.content, x.shadow] {
                     if k != 0 {
                         st.push(k);
+                    }
+                }
+            }
+            if let Some(n) = self.attr_n(i, Name::ID).map(Name::new) {
+                if let Some(v) = self.ids.get_mut(&n) {
+                    v.retain(|k| *k != i);
+                    if v.is_empty() {
+                        self.ids.remove(&n);
                     }
                 }
             }
@@ -680,27 +784,42 @@ impl Dom {
         self.kids(h).find(|k| self.is_html(*k, "head")).unwrap_or(0)
     }
     pub fn by_id(&mut self, s: &str) -> Id {
-        if self.ids_version != self.style_version {
-            self.ids.clear();
-            let mut i = DOC;
-            loop {
-                i = self.next_in(DOC, i);
-                if i == 0 {
-                    break;
-                }
-                if let Some(v) = self.attr(i, "id") {
-                    if !v.is_empty() {
-                        let n = Name::new(v);
-                        self.ids.entry(n).or_insert(i);
-                    }
-                }
-            }
-            self.ids_version = self.style_version;
-        }
         if s.is_empty() {
             return 0;
         }
-        self.ids.get(&Name::new(s)).copied().unwrap_or(0)
+        let n = Name::new(s);
+        let Some(v) = self.ids.get(&n) else { return 0 };
+        let mut v = v.clone();
+        let all = v.len();
+        v.retain(|i| self.attr_n(*i, Name::ID) == Some(s));
+        if v.len() < all {
+            self.ids.insert(n, v.clone());
+        }
+        v.into_iter().filter(|i| self.root(*i) == DOC).reduce(|a, b| if self.before(a, b) { a } else { b }).unwrap_or(0)
+    }
+    /// Whether `a` comes before `b`; both are in the document.
+    fn before(&self, a: Id, b: Id) -> bool {
+        let path = |mut i: Id| {
+            let mut v = vec![i];
+            while self.n(i).parent != 0 {
+                i = self.n(i).parent;
+                v.push(i);
+            }
+            v
+        };
+        let (mut x, mut y) = (path(a), path(b));
+        let above = x.len() <= y.len();
+        while let (Some(p), Some(q)) = (x.pop(), y.pop()) {
+            if p != q {
+                let mut k = p;
+                while k != 0 && k != q {
+                    k = self.n(k).next;
+                }
+                return k == q;
+            }
+        }
+        // One contains the other.
+        above
     }
     pub fn text_of(&self, i: Id) -> String {
         let mut o = String::new();

@@ -118,6 +118,8 @@ pub struct Popup {
 }
 
 pub struct Page {
+    #[cfg(feature = "v8")]
+    pub v8: Option<Rc<crate::v8run::Realm>>,
     pub d: Dom,
     pub st: Styler,
     pub tree: Tree,
@@ -726,8 +728,13 @@ fn work(
     t.enter(|vm| {
         bind::start_worker(vm, me, &name);
         if module {
-            match vm.eval_module(&src, &url) {
-                Ok(m) => pg().keep_module(vm, m),
+            let r = crate::v8run::eval_module(vm, &src, &url).map(|v| v.to_obj());
+            match r {
+                Ok(m) => {
+                    if let Some(m) = m {
+                        pg().keep_module(vm, m)
+                    }
+                }
                 Err(e) => bind::report(vm, e),
             }
             bind::checkpoint(vm);
@@ -1051,11 +1058,15 @@ fn exec(vm: &mut Vm, n: u32) {
     let old = std::mem::replace(&mut p.current, if s.module { 0 } else { id });
     if s.module {
         p.depth += 1;
-        let r = vm.eval_module(&src, &s.url);
+        let r = crate::v8run::eval_module(vm, &src, &s.url).map(|v| v.to_obj());
         p.depth -= 1;
         drop(src);
         match r {
-            Ok(m) => p.keep_module(vm, m),
+            Ok(m) => {
+                if let Some(m) = m {
+                    p.keep_module(vm, m)
+                }
+            }
             Err(e) => bind::report(vm, e),
         }
         bind::checkpoint(vm);
@@ -1546,6 +1557,8 @@ impl Page {
         let now = Instant::now();
         let dark = env.dark.get();
         Page {
+            #[cfg(feature = "v8")]
+            v8: None,
             d: Dom::new(),
             st: Styler::new(Media { w: vw, h: vh, dpr, dark, print: false }),
             tree: Tree::default(),
@@ -1925,7 +1938,7 @@ impl Page {
     }
     fn keep_module(&mut self, vm: &mut Vm, m: Obj) {
         if m.class == js::object::Class::Promise {
-            vm.run_jobs();
+            crate::v8run::pump(vm);
             let q = m.promise();
             if q.state == 2 && !q.handled {
                 q.handled = true;

@@ -601,17 +601,42 @@ pub struct Surf {
     pub w: i32,
     pub h: i32,
     pub px: Vec<u32>,
-    pub acc: Vec<f32>,
+    pub acc: Acc,
+}
+/// Where the outlines of a shape are added up: for each pixel, by how much the
+/// coverage changes there. All zero between two shapes.
+#[derive(Default)]
+pub struct Acc {
+    a: Vec<f32>,
+    /// The part of each row that was written to.
+    rows: Vec<(u32, u32)>,
+}
+/// Coverage from the sum of the changes up to a pixel.
+#[inline]
+fn covered(s: f32, evenodd: bool) -> u8 {
+    let s = s.abs();
+    let v = if evenodd {
+        let m = s - (s as i32 & !1) as f32;
+        if m > 1.0 {
+            2.0 - m
+        } else {
+            m
+        }
+    } else {
+        s.min(1.0)
+    };
+    (v * 255.0 + 0.5) as u8
 }
 impl Surf {
     pub fn new(x: i32, y: i32, w: i32, h: i32) -> Surf {
-        Surf { x, y, w: w.max(0), h: h.max(0), px: vec![0; (w.max(0) * h.max(0)) as usize], acc: vec![] }
+        Surf { x, y, w: w.max(0), h: h.max(0), px: vec![0; (w.max(0) * h.max(0)) as usize], acc: Default::default() }
     }
     pub fn area(&self) -> Rect {
         Rect::new(self.x as f32, self.y as f32, self.w as f32, self.h as f32)
     }
     /// Coverage of a device-space path within a clip rectangle.
-    pub fn cover(&mut self, p: &Path, evenodd: bool, clip: Rect) -> Option<Mask> {
+    /// Adds up the outlines of a path. Returns the area it covers.
+    fn trace(&mut self, p: &Path, clip: Rect) -> Option<(i32, i32, i32, i32)> {
         let b = p.bounds();
         if !(b.w.is_finite() && b.h.is_finite()) {
             return None;
@@ -626,46 +651,117 @@ impl Surf {
         if w <= 0 || h <= 0 {
             return None;
         }
-        let n = ((w + 2) * h) as usize;
-        self.acc.clear();
-        self.acc.resize(n, 0.0);
-        let st = (w + 2) as usize;
+        let n = (w as usize + 2) * h as usize;
+        if self.acc.a.len() < n {
+            self.acc.a.resize(n, 0.0);
+        }
+        self.acc.rows.clear();
+        self.acc.rows.resize(h as usize, (u32::MAX, 0));
         let (ox, oy) = (x0 as f32, y0 as f32);
         for (c, _) in p.flatten(1.0) {
             let k = c.len();
             for i in 0..k {
                 let (a, b) = (c[i], c[(i + 1) % k]);
-                edge(&mut self.acc, st, w as f32, h as f32, a.0 - ox, a.1 - oy, b.0 - ox, b.1 - oy);
+                edge(&mut self.acc, w as f32, h as f32, a.0 - ox, a.1 - oy, b.0 - ox, b.1 - oy);
             }
         }
-        let mut a = vec![0u8; (w * h) as usize];
-        for y in 0..h as usize {
+        Some((x0, y0, w, h))
+    }
+    /// Gives back what a large shape needed.
+    fn traced(&mut self) {
+        if self.acc.a.capacity() > 1 << 20 {
+            self.acc = Acc::default();
+        }
+    }
+    pub fn cover(&mut self, p: &Path, evenodd: bool, clip: Rect) -> Option<Mask> {
+        let (x0, y0, w, h) = self.trace(p, clip)?;
+        let mut a = vec![0u8; w as usize * h as usize];
+        let st = w as usize + 2;
+        for (y, to) in a.chunks_exact_mut(w as usize).enumerate() {
+            let (i, j) = self.acc.rows[y];
+            if i > j {
+                continue;
+            }
+            let (i, j) = (i as usize, j as usize);
+            let row = &mut self.acc.a[y * st..(y + 1) * st];
             let mut s = 0.0;
-            let row = &self.acc[y * st..];
-            for x in 0..w as usize {
-                s += row[x];
-                let v = if evenodd {
-                    let m = s.abs() % 2.0;
-                    if m > 1.0 {
-                        2.0 - m
-                    } else {
-                        m
-                    }
-                } else {
-                    s.abs().min(1.0)
-                };
-                a[y * w as usize + x] = (v * 255.0 + 0.5) as u8;
+            let mut v = 0;
+            for (d, o) in row[i..=j].iter().zip(to[i.min(w as usize)..].iter_mut()) {
+                if *d != 0.0 {
+                    s += d;
+                    v = covered(s, evenodd);
+                }
+                *o = v;
             }
+            if j + 1 < w as usize {
+                to[j + 1..].fill(v);
+            }
+            row[i..=j].fill(0.0);
         }
-        if self.acc.capacity() > 1 << 20 {
-            self.acc = vec![];
-        }
+        self.traced();
         Some(Mask { x: x0, y: y0, w, h, a })
     }
     pub fn fill(&mut self, p: &Path, evenodd: bool, s: &Src, clip: &Clip, mode: K) {
-        if let Some(m) = self.cover(p, evenodd, clip.r) {
-            self.mask(&m, s, clip, mode);
+        let Some((x0, y0, w, h)) = self.trace(p, clip.r) else { return };
+        let c = clip.r.cut(self.area());
+        let (cx0, cx1) = (c.x.round() as i32, (c.x + c.w).round() as i32);
+        let (cy0, cy1) = (c.y.round() as i32, (c.y + c.h).round() as i32);
+        let st = w as usize + 2;
+        let mut acc = std::mem::take(&mut self.acc);
+        let mut cov: Vec<u8> = vec![];
+        for y in 0..h {
+            let (i, j) = acc.rows[y as usize];
+            if i > j {
+                continue;
+            }
+            let (i, j) = (i as usize, j as usize);
+            let row = &mut acc.a[y as usize * st..(y as usize + 1) * st];
+            if (cy0..cy1).contains(&(y + y0)) {
+                // Draws pixels from `a` on, with what was collected or alike.
+                let mut put = |a: usize, n: usize, cov: Option<&[u8]>| {
+                    let (a, b) = (x0 + a as i32, x0 + (a + n) as i32);
+                    let (p, q) = (a.max(cx0), b.min(cx1));
+                    if p < q {
+                        let cov = cov.map(|c| &c[(p - a) as usize..(q - a) as usize]);
+                        self.span(p, q, y + y0, cov, s, clip, mode);
+                    }
+                };
+                let w = w as usize;
+                let mut sum = 0.0;
+                let mut x = i;
+                cov.clear();
+                while x < w {
+                    if x <= j {
+                        sum += row[x];
+                    }
+                    let v = covered(sum, evenodd);
+                    // Inside of a shape and outside of it nothing changes.
+                    let n = match row[(x + 1).min(j + 1)..=j].iter().position(|d| *d != 0.0) {
+                        Some(n) => n + 1,
+                        None => w - x,
+                    }
+                    .min(w - x);
+                    if n >= 8 && (v == 0 || v == 255) {
+                        if !cov.is_empty() {
+                            put(x - cov.len(), cov.len(), Some(&cov));
+                            cov.clear();
+                        }
+                        if v == 255 {
+                            put(x, n, None);
+                        }
+                    } else {
+                        cov.resize(cov.len() + n, v);
+                    }
+                    x += n;
+                }
+                if !cov.is_empty() {
+                    put(w - cov.len(), cov.len(), Some(&cov));
+                }
+            }
+            row[i..=j].fill(0.0);
         }
+        self.acc = acc;
+        self.traced();
     }
     /// Fills an axis-aligned device rectangle.
     pub fn rect(&mut self, r: Rect, s: &Src, clip: &Clip, mode: K) {
@@ -840,7 +936,8 @@ impl Surf {
     }
 }
 /// Adds the signed area to the left of an edge to the accumulation buffer.
-fn edge(acc: &mut [f32], st: usize, w: f32, h: f32, x0: f32, y0: f32, x1: f32, y1: f32) {
+#[allow(clippy::too_many_arguments)]
+fn edge(acc: &mut Acc, w: f32, h: f32, x0: f32, y0: f32, x1: f32, y1: f32) {
     if y0 == y1 {
         return;
     }
@@ -853,9 +950,11 @@ fn edge(acc: &mut [f32], st: usize, w: f32, h: f32, x0: f32, y0: f32, x1: f32, y
     if y0 < 0.0 {
         x -= y0 * dxdy;
     }
+    let st = w as usize + 2;
     let (ys, ye) = (y0.max(0.0), y1.min(h));
     for y in ys as usize..(ye.ceil() as usize).min(h as usize) {
-        let row = &mut acc[y * st..(y + 1) * st];
+        let row = &mut acc.a[y * st..(y + 1) * st];
+        let used = &mut acc.rows[y];
         let dy = ((y + 1) as f32).min(ye) - (y as f32).max(ys);
         if dy <= 0.0 {
             continue;
@@ -869,12 +968,14 @@ fn edge(acc: &mut [f32], st: usize, w: f32, h: f32, x0: f32, y0: f32, x1: f32, y
         }
         if b <= 0.0 {
             row[0] += d;
+            *used = (0, used.1);
             continue;
         }
         let (a, b) = (a.max(0.0), b.min(w));
         let a0 = a.floor();
         let i = a0 as usize;
         let b1 = b.ceil();
+        *used = (used.0.min(i as u32), used.1.max((i as u32 + 1).max(b1 as u32)));
         if b1 as usize <= i + 1 {
             let xm = 0.5 * (a + b) - a0;
             row[i] += d - d * xm;
