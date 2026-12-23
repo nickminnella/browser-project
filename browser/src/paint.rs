@@ -333,11 +333,35 @@ thread_local! { static GLYPHS: RefCell<HashMap<GlyphKey, Option<Rc<Mask>>>> = Re
 type Shrunk = (QuickMap<(usize, u32, u32, u32, u32), (Rc<Bitmap>, Rc<Bitmap>)>, usize);
 thread_local! { static SHRUNK: RefCell<Shrunk> = RefCell::default(); }
 const SHRUNK_MAX: usize = 4 << 20;
+/// Blurred shadows, which boxes of one style share, and how many bytes all have.
+type Shadows = (HashMap<ShadowKey, Rc<ShadowTile>>, usize);
+thread_local! { static SHADOWS: RefCell<Shadows> = RefCell::default(); }
+const SHADOWS_MAX: usize = 2 << 20;
 
 pub fn trim() {
     SHRUNK.with(|s| *s.borrow_mut() = Default::default());
+    SHADOWS.with(|s| *s.borrow_mut() = Default::default());
     GLYPHS.with(|g| *g.borrow_mut() = HashMap::new());
     EMOJI.with(|g| *g.borrow_mut() = HashMap::new());
+}
+/// The picture of a shadow, unless it is too large to keep.
+fn shadow_tile(k: &ShadowKey) -> Option<Rc<ShadowTile>> {
+    if k.size() > SHADOWS_MAX / 4 {
+        return None;
+    }
+    SHADOWS.with(|s| {
+        let mut s = s.borrow_mut();
+        if let Some(t) = s.0.get(k) {
+            return Some(t.clone());
+        }
+        let t = Rc::new(ShadowTile::new(k)?);
+        if s.1 + t.size() > SHADOWS_MAX {
+            *s = Default::default();
+        }
+        s.1 += t.size();
+        s.0.insert(k.clone(), t.clone());
+        Some(t)
+    })
 }
 /// Draws text with its baseline at (x, y) under a transform.
 pub fn draw_text(sf: &mut Surf, tx: &Tx, t: &str, x: f32, y: f32, extra: f32, src: &Src, m: &Mat, clip: &Clip) -> f32 {
@@ -1894,6 +1918,33 @@ impl<'a> Painter<'a> {
             g.draw_svg(&mut self.sf, r, m, clip);
         }
     }
+    /// Draws a blurred shadow from the kept ones, or returns false if it is of
+    /// no kind that is kept. `cast` is the box that is blurred; `edge`, already
+    /// on the device, is where an inset shadow ends and any other one starts.
+    #[allow(clippy::too_many_arguments)]
+    fn kept_shadow(
+        &mut self,
+        cast: (Rect, &[(f32, f32); 4]),
+        edge: (Rect, &[(f32, f32); 4]),
+        sigma: f32,
+        inset: bool,
+        c: Color,
+        cx: &Cx,
+    ) -> bool {
+        let (kx, ky) = (cx.m.0[0], cx.m.0[3]);
+        if self.hit.is_some() || !cx.m.axis() || kx <= 0.0 || ky <= 0.0 {
+            return false;
+        }
+        let scaled = |c: &[(f32, f32); 4]| c.map(|c| (c.0 * kx, c.1 * ky));
+        let cast = (cx.m.rect(cast.0), scaled(cast.1));
+        let Some((k, at)) = ShadowKey::new(cast, (edge.0, scaled(edge.1)), sigma, inset) else { return false };
+        if at.bounds(&k).cut(cx.clip.r).cut(self.sf.area()).empty() {
+            return true;
+        }
+        let Some(t) = shadow_tile(&k) else { return false };
+        self.sf.shadow(&t, &at, &Src::Solid(c), &cx.clip, K::Normal);
+        true
+    }
     fn shadow(&mut self, l: &[Tk], r: Rect, rd: &[(f32, f32); 4], s: &Style, cx: &Cx, inset: bool, q: &[f32; 4]) {
         if l.iter().any(|k| k.id() == "inset") != inset {
             return;
@@ -1915,6 +1966,14 @@ impl<'a> Painter<'a> {
             let pr = Rect::new(q[3], q[0], r.w - q[1] - q[3], r.h - q[0] - q[2]);
             let pd = shrink(rd, q[0], q[1], q[2], q[3]);
             let sharp = cx.m.axis() && pd.iter().all(|c| c.0 <= 0.0);
+            let hole = Rect::new(pr.x + dx + sp, pr.y + dy + sp, pr.w - 2.0 * sp, pr.h - 2.0 * sp);
+            let hd = shrink(&pd, sp, sp, sp, sp);
+            if bl > 0.0 && hole.w > 0.0 && hole.h > 0.0 {
+                let edge = if sharp { snap(cx.m.rect(pr)) } else { cx.m.rect(pr) };
+                if self.kept_shadow((hole, &hd), (edge, &pd), bl / 2.0 * k, true, c, cx) {
+                    return;
+                }
+            }
             let c2 = if sharp {
                 let mut c = cx.clip.clone();
                 c.r = c.r.cut(snap(cx.m.rect(pr)));
@@ -1923,10 +1982,9 @@ impl<'a> Painter<'a> {
                 let Some(c) = self.path_clip(&Path::round(pr, &pd).map(&cx.m), false, &cx.clip) else { return };
                 c
             };
-            let hole = Rect::new(pr.x + dx + sp, pr.y + dy + sp, pr.w - 2.0 * sp, pr.h - 2.0 * sp);
             let mut p = Path::rect(pr.grow(bl * 2.0 + dx.abs() + dy.abs() + sp.abs() + 2.0));
             if hole.w > 0.0 && hole.h > 0.0 {
-                p.add_round(hole, &shrink(&pd, sp, sp, sp, sp));
+                p.add_round(hole, &hd);
             }
             let area = c2.r.grow(ext).cut(self.sf.area().grow(ext));
             if let Some(mut m) = cover_free(&p.map(&cx.m), true, area) {
@@ -1946,6 +2004,9 @@ impl<'a> Painter<'a> {
         } else {
             shrink(rd, -sp, -sp, -sp, -sp)
         };
+        if bl > 0.0 && self.kept_shadow((o, &od), (cx.m.rect(r), rd), bl / 2.0 * k, false, c, cx) {
+            return;
+        }
         let p = Path::round(o, &od).map(&cx.m);
         // Without rotation or skew the blurred shape can be computed directly.
         let direct = cx.m.axis() && cx.m.0[0] > 0.0 && cx.m.0[3] > 0.0;
@@ -2713,31 +2774,6 @@ fn hex_color(s: &str) -> Color {
 fn snap(r: Rect) -> Rect {
     let (x, y) = (r.x.round(), r.y.round());
     Rect::new(x, y, (r.x + r.w).round() - x, (r.y + r.h).round() - y)
-}
-fn cover_free(p: &Path, eo: bool, area: Rect) -> Option<Mask> {
-    if area.empty() {
-        return None;
-    }
-    let (x, y) = (area.x.floor() as i32, area.y.floor() as i32);
-    let (w, h) = (area.w.ceil() as i32 + 1, area.h.ceil() as i32 + 1);
-    if w as i64 * h as i64 > 64_000_000 {
-        return None;
-    }
-    let mut s = Surf::new(0, 0, 0, 0);
-    s.x = x;
-    s.y = y;
-    s.w = w;
-    s.h = h;
-    let m = s.cover(p, eo, s.area())?;
-    if m.x == x && m.y == y && m.w == w && m.h == h {
-        return Some(m);
-    }
-    let mut o = Mask { x, y, w, h, a: vec![0; (w * h) as usize] };
-    for r in 0..m.h {
-        let d = ((m.y + r - y) * w + m.x - x) as usize;
-        o.a[d..d + m.w as usize].copy_from_slice(&m.a[(r * m.w) as usize..((r + 1) * m.w) as usize]);
-    }
-    Some(o)
 }
 pub fn point_in(p: &Path, x: f32, y: f32, eo: bool) -> bool {
     let mut w = 0;
