@@ -58,8 +58,7 @@ clipboard. The rest is in this repository.
 
 ```sh
 cargo test --release
-git clone --depth 1 https://github.com/WebAssembly/testsuite
-WASM_SPEC=$PWD/testsuite cargo test --release -p js --test wasm_spec -- --nocapture
-git clone --depth 1 https://github.com/tc39/test262
-target/release/jsrun --test262 test262 --jobs 4 --fail failures.txt annexB built-ins harness language
+git clone --depth 1 https://github.com/tc39/test262 ../test262
+cargo build --release
+target/release/jsrun --test262 ../test262 --jobs 4 --fail failures.txt annexB built-ins harness language
 ```
