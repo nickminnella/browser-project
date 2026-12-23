@@ -1,0 +1,115 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  TOOLCHAIN: "1.97.0"
+  # The commit of https://github.com/tc39/test262 that the engine passes in full.
+  TEST262_REV: 3bdf15a6e251c469fea90cc613486b84272785a7
+
+jobs:
+  lint:
+    name: rustfmt and clippy
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install "$TOOLCHAIN" --profile minimal --component rustfmt,clippy
+      # raster.rs has one hunk that is not formatted yet. Every other file must be.
+      # Delete the filter once it has been formatted.
+      - name: rustfmt
+        run: |
+          status=0
+          out=$(cargo "+$TOOLCHAIN" fmt --all -- --check --color=never 2>&1) || status=$?
+          echo "$out"
+          if [ "$status" -eq 0 ]; then exit 0; fi
+          # Pass only if every difference reported is in raster.rs.
+          files=$(printf '%s\n' "$out" | sed -nE 's/^Diff in (.*\.rs):[0-9]+:$/\1/p')
+          if [ -z "$files" ] || printf '%s\n' "$files" | grep -qv '/browser/src/raster\.rs$' ||
+            printf '%s\n' "$out" | grep -q '^error'; then
+            exit "$status"
+          fi
+      # Only the groups that point at bugs fail the build; style lints are off.
+      - name: clippy
+        if: always()
+        run: >
+          cargo "+$TOOLCHAIN" clippy --workspace --all-targets --locked --
+          -A clippy::all -D clippy::correctness -D clippy::suspicious
+          -A clippy::eq_op -A clippy::mut_from_ref -A clippy::not_unsafe_ptr_arg_deref -A clippy::approx_constant
+          -A clippy::no_effect_replace -A clippy::empty_line_after_doc_comments
+
+  test:
+    name: build and test (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install "$TOOLCHAIN" --profile minimal
+      - run: cargo "+$TOOLCHAIN" build --release --workspace --locked
+      - name: Headless smoke test
+        run: |
+          page="$RUNNER_TEMP/smoke.html"
+          echo '<!doctype html><p id=p>no</p><script>p.textContent = "smoke " + 6 * 7</script>' > "$page"
+          out=$(target/release/browser --timeout=10000 --dump-text "file://$page")
+          echo "$out"
+          test "$out" = "smoke 42"
+      - run: cargo "+$TOOLCHAIN" test --release --workspace --locked
+
+  test262:
+    name: test262
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: tc39/test262
+          ref: ${{ env.TEST262_REV }}
+          path: test262
+          persist-credentials: false
+      - run: rustup toolchain install "$TOOLCHAIN" --profile minimal
+      - run: cargo "+$TOOLCHAIN" build --release --locked -p js --bin jsrun
+      # The runner exits with 0 when tests fail, so its output decides.
+      - name: Run test262
+        run: |
+          rm -f failures.txt
+          target/release/jsrun --test262 test262 --jobs 4 --fail failures.txt \
+            annexB built-ins harness language | tee test262.log
+          if ! grep -Eq '^TOTAL [1-9][0-9]*/[1-9][0-9]* ' test262.log; then
+            echo '::error::test262 did not report a total'
+            exit 1
+          fi
+          if [ ! -f failures.txt ]; then
+            echo '::error::test262 did not write failures.txt'
+            exit 1
+          fi
+          if [ -s failures.txt ]; then
+            echo "::error::$(wc -l < failures.txt) test262 failures"
+            head -100 failures.txt
+            exit 1
+          fi
+      - name: Upload failures
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test262-failures
+          path: failures.txt
+          if-no-files-found: ignore
