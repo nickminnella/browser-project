@@ -1132,9 +1132,10 @@ pub fn blur_mask(m: &mut Mask, sigma: f32) {
 pub fn blur_px(px: &mut [u32], w: usize, h: usize, sigma: f32) {
     blur(px, w, h, sigma, 4)
 }
-fn blur(px: &mut [u32], w: usize, h: usize, sigma: f32, ch: usize) {
-    if sigma <= 0.0 || w == 0 || h == 0 {
-        return;
+/// How far each of the three box blurs reaches to either side.
+fn passes(sigma: f32) -> [usize; 3] {
+    if sigma <= 0.0 {
+        return [0; 3];
     }
     let ideal = (12.0 * sigma * sigma / 3.0 + 1.0).sqrt();
     let mut lo = ideal.floor() as i32;
@@ -1142,10 +1143,16 @@ fn blur(px: &mut [u32], w: usize, h: usize, sigma: f32, ch: usize) {
         lo -= 1;
     }
     let m = ((12.0 * sigma * sigma - (3 * lo * lo + 12 * lo + 9) as f32) / (-4 * lo - 4) as f32).round() as i32;
+    [0, 1, 2].map(|pass| (((if pass < m { lo } else { lo + 2 }) - 1) / 2).max(0) as usize)
+}
+fn blur(px: &mut [u32], w: usize, h: usize, sigma: f32, ch: usize) {
+    if sigma <= 0.0 || w == 0 || h == 0 {
+        return;
+    }
     let mut line = vec![0u32; w.max(h)];
-    for pass in 0..3 {
-        let r = ((if pass < m { lo } else { lo + 2 }) - 1) / 2;
-        if r <= 0 {
+    for r in passes(sigma) {
+        let r = r as i32;
+        if r == 0 {
             continue;
         }
         for axis in 0..2 {
@@ -1174,6 +1181,203 @@ fn blur(px: &mut [u32], w: usize, h: usize, sigma: f32, ch: usize) {
                         s[q] = s[q] + (a >> (8 * q) & 255) - (b >> (8 * q) & 255);
                     }
                 }
+            }
+        }
+    }
+}
+
+pub fn cover_free(p: &Path, eo: bool, area: Rect) -> Option<Mask> {
+    if area.empty() {
+        return None;
+    }
+    let (x, y) = (area.x.floor() as i32, area.y.floor() as i32);
+    let (w, h) = (area.w.ceil() as i32 + 1, area.h.ceil() as i32 + 1);
+    if w as i64 * h as i64 > 64_000_000 {
+        return None;
+    }
+    let mut s = Surf::new(0, 0, 0, 0);
+    s.x = x;
+    s.y = y;
+    s.w = w;
+    s.h = h;
+    let m = s.cover(p, eo, s.area())?;
+    if m.x == x && m.y == y && m.w == w && m.h == h {
+        return Some(m);
+    }
+    let mut o = Mask { x, y, w, h, a: vec![0; (w * h) as usize] };
+    for r in 0..m.h {
+        let d = ((m.y + r - y) * w + m.x - x) as usize;
+        o.a[d..d + m.w as usize].copy_from_slice(&m.a[(r * m.w) as usize..((r + 1) * m.w) as usize]);
+    }
+    Some(o)
+}
+/// What a blurred shadow looks like, apart from where it is and how long its
+/// sides are. Edges are in parts of a pixel, left, top, right and bottom, from
+/// a whole pixel near the shadow.
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub struct ShadowKey {
+    cast: [i32; 4],
+    edge: [i32; 4],
+    cast_r: [(u32, u32); 4],
+    edge_r: [(u32, u32); 4],
+    sigma: u32,
+    inset: bool,
+    /// The column and the row that are repeated.
+    mid: (i32, i32),
+}
+/// Where a shadow goes: its whole pixel, and how often the middle column and
+/// row come again.
+pub struct ShadowAt {
+    x: i32,
+    y: i32,
+    more: (i32, i32),
+}
+/// Positions are told apart to this part of a pixel.
+const PART: f32 = 256.0;
+
+impl ShadowKey {
+    /// `cast` is the box that is blurred. An inset shadow is what lies outside
+    /// of it and inside of `edge`; any other is what lies outside of `edge`.
+    pub fn new(
+        cast: (Rect, [(f32, f32); 4]),
+        edge: (Rect, [(f32, f32); 4]),
+        sigma: f32,
+        inset: bool,
+    ) -> Option<(ShadowKey, ShadowAt)> {
+        let base = if inset { edge.0 } else { cast.0 };
+        let far = |r: Rect| [r.x, r.y, r.w, r.h].iter().any(|v| !(v.abs() < 1e6));
+        if far(cast.0) || far(edge.0) || !sigma.is_finite() {
+            return None;
+        }
+        let (x, y) = (base.x.floor(), base.y.floor());
+        let part = |r: Rect| [r.x - x, r.y - y, r.x + r.w - x, r.y + r.h - y].map(|v| (v * PART).round() as i32);
+        let (mut a, mut b) = (part(cast.0), part(edge.0));
+        let px = |v: i32| v as f64 / PART as f64;
+        let reach = passes(sigma).iter().sum::<usize>() as f32;
+        // Between the corners, and out of reach of the blur from them, all
+        // columns are the same, and so are all rows. One of them is enough.
+        let mut one = |i: usize, ca: (f32, f32), cb: (f32, f32)| {
+            let lo = (px(a[i]) + (ca.0 + reach) as f64).max(px(b[i]) + cb.0 as f64).ceil() as i32;
+            let hi = (px(a[i + 2]) - (ca.1 + reach) as f64).min(px(b[i + 2]) - cb.1 as f64).floor() as i32;
+            let more = (hi - lo - 1).max(0);
+            a[i + 2] -= more * PART as i32;
+            b[i + 2] -= more * PART as i32;
+            (if more > 0 { lo } else { 0 }, more)
+        };
+        let wide = |c: &[(f32, f32); 4]| (c[0].0.max(c[3].0), c[1].0.max(c[2].0));
+        let high = |c: &[(f32, f32); 4]| (c[0].1.max(c[1].1), c[2].1.max(c[3].1));
+        let (mx, nx) = one(0, wide(&cast.1), wide(&edge.1));
+        let (my, ny) = one(1, high(&cast.1), high(&edge.1));
+        let bits = |c: [(f32, f32); 4]| c.map(|c| (c.0.to_bits(), c.1.to_bits()));
+        let k = ShadowKey {
+            cast: a,
+            edge: b,
+            cast_r: bits(cast.1),
+            edge_r: bits(edge.1),
+            sigma: sigma.to_bits(),
+            inset,
+            mid: (mx, my),
+        };
+        Some((k, ShadowAt { x: x as i32, y: y as i32, more: (nx, ny) }))
+    }
+    fn reach(&self) -> i32 {
+        passes(f32::from_bits(self.sigma)).iter().sum::<usize>() as i32
+    }
+    /// The pixels that are kept: left, top, width and height.
+    fn area(&self) -> (i32, i32, i32, i32) {
+        let (e, g) = if self.inset { (&self.edge, 0) } else { (&self.cast, self.reach()) };
+        let end = |v: i32| (v as f32 / PART).ceil() as i32 + g;
+        (-g, -g, (end(e[2]) + g).max(0), (end(e[3]) + g).max(0))
+    }
+    /// How many bytes the picture needs.
+    pub fn size(&self) -> usize {
+        let (_, _, w, h) = self.area();
+        w as usize * h as usize
+    }
+}
+impl ShadowAt {
+    /// The part of the device that the shadow may touch.
+    pub fn bounds(&self, k: &ShadowKey) -> Rect {
+        let (x, y, w, h) = k.area();
+        Rect::new((self.x + x) as f32, (self.y + y) as f32, (w + self.more.0) as f32, (h + self.more.1) as f32)
+    }
+}
+/// A blurred shadow without the columns and rows that only repeat.
+pub struct ShadowTile {
+    m: Mask,
+    mid: (i32, i32),
+}
+impl ShadowTile {
+    pub fn new(k: &ShadowKey) -> Option<ShadowTile> {
+        let (x, y, w, h) = k.area();
+        if w <= 0 || h <= 0 {
+            return None;
+        }
+        let area = Rect::new(x as f32, y as f32, w as f32, h as f32);
+        let shape = |e: &[i32; 4], c: &[(u32, u32); 4]| {
+            let e = e.map(|v| v as f32 / PART);
+            let c = c.map(|c| (f32::from_bits(c.0), f32::from_bits(c.1)));
+            Path::round(Rect::new(e[0], e[1], e[2] - e[0], e[3] - e[1]), &c)
+        };
+        let (cast, edge) = (shape(&k.cast, &k.cast_r), shape(&k.edge, &k.edge_r));
+        let around = |p: &Path, a: Rect| {
+            let mut o = Path::rect(a.join(p.bounds()).grow(4.0));
+            o.append(p);
+            o
+        };
+        // Curves that cross the border of what is drawn are not exact there.
+        let r = k.cast_r.iter().chain(&k.edge_r).map(|c| f32::from_bits(c.0)).fold(0.0, f32::max);
+        let wide = area.grow(r.ceil());
+        // Around an inset shadow all is dark, as far as the blur can see.
+        let (mut m, cut) = if k.inset {
+            let a = wide.grow(k.reach() as f32);
+            (cover_free(&around(&cast, a), true, a)?, cover_free(&edge, false, area)?)
+        } else {
+            (cover_free(&cast, false, area)?, cover_free(&around(&edge, wide), true, wide)?)
+        };
+        blur_mask(&mut m, f32::from_bits(k.sigma));
+        let mut a = Vec::with_capacity(w as usize * h as usize);
+        for r in y..y + h {
+            let row = |m: &Mask| ((r - m.y) * m.w + x - m.x) as usize;
+            let (p, q) = (&m.a[row(&m)..][..w as usize], &cut.a[row(&cut)..][..w as usize]);
+            a.extend(p.iter().zip(q).map(|(p, q)| ((*p as u32 * *q as u32 + 127) / 255) as u8));
+        }
+        Some(ShadowTile { m: Mask { x, y, w, h, a }, mid: (k.mid.0 - x, k.mid.1 - y) })
+    }
+    pub fn size(&self) -> usize {
+        self.m.a.len()
+    }
+}
+impl Surf {
+    /// Draws a kept shadow, with its middle column and row as often as needed.
+    pub fn shadow(&mut self, t: &ShadowTile, at: &ShadowAt, s: &Src, clip: &Clip, mode: K) {
+        let c = clip.r.cut(self.area());
+        let (cx0, cx1) = (c.x.round() as i32, (c.x + c.w).round() as i32);
+        let (cy0, cy1) = (c.y.round() as i32, (c.y + c.h).round() as i32);
+        let m = &t.m;
+        let (x, y) = (at.x + m.x, at.y + m.y);
+        let (nx, ny) = at.more;
+        // The middle column with its copies.
+        let (a, b) = (x + t.mid.0, x + t.mid.0 + 1 + nx);
+        let (ma, mb) = (a.max(cx0), b.min(cx1));
+        let mut same = vec![0u8; (mb - ma).max(0) as usize];
+        for yy in y.max(cy0)..(y + m.h + ny).min(cy1) {
+            let r = yy - y;
+            let r = if r <= t.mid.1 { r } else { (r - ny).max(t.mid.1) };
+            let row = &m.a[(r * m.w) as usize..][..m.w as usize];
+            // Columns `p` to `q`; column `o` of the device is the first of the row.
+            let mut put = |p: i32, q: i32, o: i32| {
+                let (p, q) = (p.max(cx0), q.min(cx1));
+                if p < q {
+                    self.span(p, q, yy, Some(&row[(p - o) as usize..(q - o) as usize]), s, clip, mode);
+                }
+            };
+            put(x, a, x);
+            put(b, x + m.w + nx, x + nx);
+            let v = row[t.mid.0 as usize];
+            if ma < mb && v > 0 {
+                same.fill(v);
+                self.span(ma, mb, yy, Some(&same), s, clip, mode);
             }
         }
     }
