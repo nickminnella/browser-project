@@ -1166,7 +1166,11 @@ mod shadow_tests {
             let m = shadow_mask(r, &[(radius, radius); 4], 8.0, Rect::new(0.0, 0.0, 200.0, 140.0)).unwrap();
             let get = |x: i32, y: i32| {
                 let (i, j) = (x - m.x, y - m.y);
-                if i < 0 || j < 0 || i >= m.w || j >= m.h { 0 } else { m.a[(j * m.w + i) as usize] as i32 }
+                if i < 0 || j < 0 || i >= m.w || j >= m.h {
+                    0
+                } else {
+                    m.a[(j * m.w + i) as usize] as i32
+                }
             };
             assert!(get(100, 70) >= 250, "middle");
             assert!((get(100, 40) - 128).abs() <= 16, "top edge {}", get(100, 40));
