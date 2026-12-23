@@ -24,6 +24,8 @@ pub mod style;
 pub mod svg;
 pub mod sys;
 pub mod text;
+#[cfg_attr(not(feature = "v8"), path = "v8off.rs")]
+pub mod v8run;
 pub mod webaudio;
 #[cfg(feature = "window")]
 pub mod window;

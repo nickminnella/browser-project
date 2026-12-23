@@ -298,9 +298,44 @@ pub fn gradient(k: &Tk, r: Rect, cur: Color) -> Option<Grad> {
     Some(Grad::new(shape, st.into_iter().filter_map(|s| Some((s.0?, s.1?))).collect(), rep, false))
 }
 
+/// A picture in the size it is shown in, unless it has that size already or is
+/// too large to keep.
+fn shrunk(b: &Rc<Bitmap>, m: &Mat, d: Rect) -> Option<Rc<Bitmap>> {
+    let n = d.w as f64 * d.h as f64;
+    if m.is_shift() || d.empty() || n > (SHRUNK_MAX / 2) as f64 {
+        return None;
+    }
+    let m = Mat::shift(-d.x, -d.y).mul(m);
+    let key = (Rc::as_ptr(b) as usize, m.0[0].to_bits(), m.0[3].to_bits(), m.0[4].to_bits(), m.0[5].to_bits());
+    SHRUNK.with(|s| {
+        let mut s = s.borrow_mut();
+        if let Some(k) = s.0.get(&key).filter(|k| (k.1.w, k.1.h) == (d.w as u32, d.h as u32)) {
+            return Some(k.1.clone());
+        }
+        let mut sf = Surf::new(0, 0, d.w as i32, d.h as i32);
+        let a = sf.area();
+        sf.rect(a, &Src::Img(b, m.inv()?, false, false, true), &Clip { r: a, masks: vec![] }, K::Normal);
+        if s.1 + sf.px.len() > SHRUNK_MAX {
+            *s = Default::default();
+        }
+        s.1 += sf.px.len();
+        let k = Rc::new(Bitmap { w: sf.w as u32, h: sf.h as u32, px: sf.px });
+        // The original is kept as well, so that its address stays its own.
+        s.0.insert(key, (b.clone(), k.clone()));
+        Some(k)
+    })
+}
+
 type GlyphKey = (u32, u16, u32, u8, bool);
 thread_local! { static GLYPHS: RefCell<HashMap<GlyphKey, Option<Rc<Mask>>>> = RefCell::new(HashMap::new()); static EMOJI: RefCell<HashMap<(u32, u16), Option<(Rc<Bitmap>, f32, f32, f32)>>> = RefCell::new(HashMap::new()); }
+/// Pictures in the size they are shown in, by address, width, height and how
+/// far they are off the pixel grid. The last number is how many pixels all have.
+type Shrunk = (QuickMap<(usize, u32, u32, u32, u32), (Rc<Bitmap>, Rc<Bitmap>)>, usize);
+thread_local! { static SHRUNK: RefCell<Shrunk> = RefCell::default(); }
+const SHRUNK_MAX: usize = 4 << 20;
+
 pub fn trim() {
+    SHRUNK.with(|s| *s.borrow_mut() = Default::default());
     GLYPHS.with(|g| *g.borrow_mut() = HashMap::new());
     EMOJI.with(|g| *g.borrow_mut() = HashMap::new());
 }
@@ -1846,6 +1881,10 @@ impl<'a> Painter<'a> {
             if let Some(inv) = mm.inv() {
                 if m.axis() {
                     let d = snap(m.rect(r));
+                    if let Some(k) = shrunk(&b, &mm, d) {
+                        self.sf.rect(d, &Src::Img(&k, Mat::shift(-d.x, -d.y), false, false, false), clip, K::Normal);
+                        return;
+                    }
                     self.sf.rect(d, &Src::Img(&b, inv, false, false, true), clip, K::Normal);
                 } else {
                     self.sf.fill(&Path::rect(r).map(m), false, &Src::Img(&b, inv, false, false, true), clip, K::Normal);

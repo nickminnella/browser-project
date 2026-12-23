@@ -582,6 +582,10 @@ fn mark_tree(p: &mut Page, t: Id, m: &mut Marker) {
     go(&p.d, t, m);
 }
 fn roots(p: &mut Page, m: &mut Marker) {
+    #[cfg(feature = "v8")]
+    if let Some(r) = &p.v8 {
+        r.roots(m);
+    }
     for o in p.protos.values() {
         m.gc(*o);
     }
@@ -650,7 +654,7 @@ pub fn run_source(vm: &mut Vm, src: &str, name: &str) {
         return;
     }
     p.depth += 1;
-    let r = vm.eval(src, name);
+    let r = crate::v8run::eval(vm, src, name);
     p.depth -= 1;
     if let Err(e) = r {
         report(vm, e);
@@ -705,7 +709,7 @@ pub fn checkpoint(vm: &mut Vm) {
     p.depth += 1;
     let mut n = 0;
     loop {
-        vm.run_jobs();
+        crate::v8run::pump(vm);
         if p.d.records.is_empty() || n > 1000 {
             break;
         }
@@ -1097,7 +1101,9 @@ fn inline_handler(vm: &mut Vm, i: Id, ty: &str, win: bool) -> Value {
     let form = p.d.elem(i).map_or(0, |_| crate::elem::form_of(&p.d, i));
     let doc = wrap(vm, DOC);
     let fm = if form == 0 { Value::obj(vm.new_object()) } else { wrap(vm, form) };
-    match vm.eval(&src, "inline handler").and_then(|w| vm.call(w, Value::UNDEF, &[Value::obj(f), fm, doc])) {
+    match crate::v8run::eval(vm, &src, "inline handler")
+        .and_then(|w| vm.call(w, Value::UNDEF, &[Value::obj(f), fm, doc]))
+    {
         Ok(v) => v,
         Err(e) => {
             report(vm, e);

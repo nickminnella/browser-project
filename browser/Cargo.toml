@@ -15,6 +15,8 @@ path = "src/main.rs"
 [features]
 default = ["window"]
 window = ["dep:winit", "dep:softbuffer", "dep:arboard"]
+# Adds `--v8`: page scripts run on V8 instead of the `js` engine.
+v8 = ["dep:v8"]
 
 [dependencies]
 js = { path = "../js" }
@@ -41,6 +43,7 @@ rust_h264 = "0.6"
 rusty_vp9 = "0.4"
 vp8-decoder = "0.1"
 rav1d = { version = "1", default-features = false, features = ["bitdepth_8", "bitdepth_16"] }
+v8 = { version = "158.1.0", optional = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 pulseaudio = "0.3"

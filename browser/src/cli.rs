@@ -28,6 +28,7 @@ Page:
   --wait=MS              keep the page running this long before output
   --dark                 prefer dark colours
   --no-scripts           do not run JavaScript
+  --v8                   run page scripts on V8 (builds with --features v8)
   --no-images            do not load images
   --profile=DIR          keep cookies and storage in this folder
   --quiet                hide console messages
@@ -277,6 +278,13 @@ pub fn main() -> i32 {
             "--wait" => o.wait = num().unwrap_or(0.0) as u64,
             "--dark" => o.dark = true,
             "--no-scripts" => o.scripts = false,
+            #[cfg(feature = "v8")]
+            "--v8" => crate::v8run::enable(),
+            #[cfg(not(feature = "v8"))]
+            "--v8" => {
+                eprintln!("This build has no V8. Build it with `cargo build --release --features v8`.");
+                return 2;
+            }
             "--no-images" => o.images = false,
             "--quiet" => o.quiet = true,
             "--profile" => o.profile = v.map(Into::into),
@@ -332,7 +340,7 @@ pub fn main() -> i32 {
     if let Some(c) = code {
         let r = t.enter(|vm| {
             pg().depth += 1;
-            let r = vm.eval(&c, "--eval");
+            let r = crate::v8run::eval(vm, &c, "--eval");
             pg().depth -= 1;
             let r = r.map(|v| js::gc::RVec::from(vec![v]));
             crate::bind::checkpoint(vm);

@@ -20,13 +20,71 @@ struct Ent {
     layer: u32,
     scope: Id,
     ua: bool,
+    /// Names that ancestors must have, as places in [`Above`].
+    above: [u16; 4],
+}
+/// How many of an element's ancestors have a tag, id, class or attribute, by the last bits
+/// of its number. Most selectors that do not match are found by this alone.
+struct Above {
+    n: Box<[u16; ABOVE]>,
+    /// The elements counted by [`Above::start`].
+    path: Vec<Id>,
+}
+const ABOVE: usize = 4096;
+const NO: u16 = u16::MAX;
+impl Above {
+    fn count(&mut self, d: &Dom, i: Id, by: i32) {
+        let Some(e) = d.elem(i) else { return };
+        let mut add = |n: Name| {
+            let v = &mut self.n[n.0 as usize % ABOVE];
+            *v = (*v as i32 + by) as u16;
+        };
+        add(e.tag);
+        for a in &e.attrs {
+            add(a.0);
+            match a.0 {
+                Name::ID => add(Name::new(&a.1)),
+                Name::CLASS => a.1.split_ascii_whitespace().for_each(|c| add(Name::new(c))),
+                _ => {}
+            }
+        }
+    }
+    /// Counts exactly the ancestors of `i`. Of those counted before, it changes
+    /// only what differs.
+    fn start(&mut self, d: &Dom, mut i: Id) {
+        let mut path = vec![];
+        loop {
+            i = match d.n(i).data {
+                Data::Fragment(_) => d.host_of(i),
+                _ => d.n(i).parent,
+            };
+            if i == 0 {
+                break;
+            }
+            path.push(i);
+        }
+        path.reverse();
+        let same = path.iter().zip(&self.path).take_while(|(a, b)| a == b).count();
+        for k in std::mem::take(&mut self.path).drain(same..) {
+            self.count(d, k, -1);
+        }
+        for k in &path[same..] {
+            self.count(d, *k, 1);
+        }
+        self.path = path;
+    }
+    fn clear(&mut self) {
+        self.n.fill(0);
+        self.path.clear();
+    }
 }
 #[derive(Default)]
 struct Index {
     ents: Vec<Ent>,
-    ids: HashMap<Name, Vec<u32>>,
-    classes: HashMap<Name, Vec<u32>>,
-    tags: HashMap<Name, Vec<u32>>,
+    ids: QuickMap<Name, Vec<u32>>,
+    classes: QuickMap<Name, Vec<u32>>,
+    tags: QuickMap<Name, Vec<u32>>,
+    attrs: QuickMap<Name, Vec<u32>>,
     rest: Vec<u32>,
     host: Vec<u32>,
     layers: Vec<Name>,
@@ -34,6 +92,55 @@ struct Index {
     props: Vec<(Name, Toks)>,
     pseudo: u16,
 }
+/// A rule that was found: pseudo-element, layer, specificity, entry.
+type Found = (u8, u32, u32, u32);
+
+/// What an element must have to match a compound: one of these ids (0), classes
+/// (1), tags (2) or attributes (3). None if that cannot be told. With `one`, a
+/// single part of the compound that is as rare as possible decides.
+fn keys(c: &[Sm], one: bool) -> Option<Vec<(u8, Name)>> {
+    let own = |k: u8| {
+        c.iter().rev().find_map(|x| match (x, k) {
+            (Sm::Id(n), 0) | (Sm::Class(n), 1) | (Sm::Tag(n), 2) | (Sm::Attr(n, ..), 3) => Some(vec![(k, *n)]),
+            _ => None,
+        })
+    };
+    let any = |rare: bool| {
+        c.iter().find_map(|x| {
+            let Sm::Is(v) = x else { return None };
+            let mut o = vec![];
+            for s in v.iter() {
+                let k = keys(&s.parts[0].0, one)?;
+                if rare && k.iter().any(|k| k.0 > 1) {
+                    return None;
+                }
+                o.extend(k);
+            }
+            Some(o)
+        })
+    };
+    own(0).or_else(|| own(1)).or_else(|| any(true)).or_else(|| own(2)).or_else(|| any(false)).or_else(|| own(3))
+}
+/// Up to four names that ancestors of the subject must have.
+fn ancestors(s: &Sel) -> [u16; 4] {
+    let mut o = [NO; 4];
+    let mut n = 0;
+    for k in 1..s.parts.len() {
+        if matches!(s.parts[k - 1].1, b'+' | b'~') {
+            continue;
+        }
+        for x in s.parts[k].0.iter() {
+            if let Sm::Id(m) | Sm::Class(m) | Sm::Tag(m) | Sm::Attr(m, ..) = x {
+                if n < 4 {
+                    o[n] = (m.0 as usize % ABOVE) as u16;
+                    n += 1;
+                }
+            }
+        }
+    }
+    o
+}
+
 /// Interpolates between keyframes, or between two styles for transitions.
 struct Anim {
     name: Name,
@@ -54,9 +161,9 @@ pub struct Styler {
     ix: Index,
     dirty: bool,
     pub media: Media,
-    cache: HashMap<u64, Vec<(Vec<u32>, usize, Rc<Style>)>>,
+    cache: QuickMap<u64, Vec<(Box<[u32]>, usize, Rc<Style>)>>,
     /// ::before, ::after and friends.
-    pub pseudo: HashMap<(Id, u8), Rc<Style>>,
+    pub pseudo: QuickMap<(Id, u8), Rc<Style>>,
     version: u64,
     pub now: f64,
     anims: HashMap<Id, Vec<Anim>>,
@@ -70,6 +177,10 @@ pub struct Styler {
     pub faces: Vec<Rc<Vec<Decl>>>,
     inline: HashMap<Box<str>, Rc<Vec<Decl>>>,
     first: bool,
+    /// The ancestors of the element whose rules are looked for, while the
+    /// document is walked.
+    above: Above,
+    walking: bool,
     /// Styles set by scripted animations.
     pub over: HashMap<Id, Vec<Decl>>,
 }
@@ -137,8 +248,8 @@ impl Styler {
             ix: Default::default(),
             dirty: true,
             media,
-            cache: HashMap::new(),
-            pseudo: HashMap::new(),
+            cache: Default::default(),
+            pseudo: Default::default(),
             version: 0,
             now: 0.0,
             anims: HashMap::new(),
@@ -151,6 +262,8 @@ impl Styler {
             inline: HashMap::new(),
             first: true,
             over: HashMap::new(),
+            above: Above { n: Box::new([0; ABOVE]), path: vec![] },
+            walking: false,
         };
         thread_local! { static UA: Rc<Vec<Rule>> = Rc::new(sheet(include_str!("ua.css"))); }
         s.sheets.push(Sheet {
@@ -194,7 +307,8 @@ impl Styler {
                 Rule::Style(sel, _, d, nested) => {
                     for (i, s) in sel.iter().enumerate() {
                         let k = ix.ents.len() as u32;
-                        ix.ents.push(Ent { sel: sel.clone(), i: i as u16, d: d.clone(), layer, scope, ua });
+                        let above = ancestors(s);
+                        ix.ents.push(Ent { sel: sel.clone(), i: i as u16, d: d.clone(), layer, scope, ua, above });
                         if s.pseudo < 16 {
                             ix.pseudo |= 1 << s.pseudo;
                         }
@@ -203,22 +317,29 @@ impl Styler {
                             ix.host.push(k);
                             continue;
                         }
-                        let mut key = None;
-                        for x in c.iter() {
-                            match x {
-                                Sm::Id(n) => {
-                                    key = Some((0, *n));
-                                    break;
+                        // Few elements have these pseudo-elements.
+                        let tags = |t: &[&str]| Some(t.iter().map(|t| (2, Name::new(t))).collect());
+                        let own = match s.pseudo {
+                            3 => tags(&["input", "textarea"]),
+                            8 => tags(&["dialog"]),
+                            9 => tags(&["input"]),
+                            _ => None,
+                        };
+                        match keys(c, true).or(own) {
+                            Some(v) => {
+                                for (kind, n) in v {
+                                    let m = match kind {
+                                        0 => &mut ix.ids,
+                                        1 => &mut ix.classes,
+                                        2 => &mut ix.tags,
+                                        _ => &mut ix.attrs,
+                                    };
+                                    let l = m.entry(n).or_default();
+                                    if l.last() != Some(&k) {
+                                        l.push(k);
+                                    }
                                 }
-                                Sm::Class(n) => key = Some((1, *n)),
-                                Sm::Tag(n) if key.is_none() => key = Some((2, *n)),
-                                _ => {}
                             }
-                        }
-                        match key {
-                            Some((0, n)) => ix.ids.entry(n).or_default().push(k),
-                            Some((1, n)) => ix.classes.entry(n).or_default().push(k),
-                            Some((_, n)) => ix.tags.entry(n).or_default().push(k),
                             None => ix.rest.push(k),
                         }
                     }
@@ -265,28 +386,32 @@ impl Styler {
             }
         }
     }
-    /// Matching rules in cascade order, as entry indexes.
-    fn collect(&self, d: &Dom, i: Id, scope: Id, pseudo: u8) -> Vec<u32> {
+    /// Matching rules in cascade order for an element (0) and its
+    /// pseudo-elements: kind, layer, specificity and entry index.
+    fn collect(&self, d: &Dom, i: Id, scope: Id) -> Vec<Found> {
         let ix = &self.ix;
-        let mut o: Vec<(u32, u32, u32)> = vec![];
+        let mut o: Vec<Found> = vec![];
         let e = d.elem(i).unwrap();
         let mut try_ = |v: &[u32]| {
             for k in v {
                 let n = &ix.ents[*k as usize];
+                if self.walking && n.above.iter().any(|a| *a != NO && self.above.n[*a as usize] == 0) {
+                    continue;
+                }
                 let s = &n.sel[n.i as usize];
-                if s.pseudo == pseudo && (n.scope == scope || n.ua) && matches(d, i, s, scope) {
-                    o.push((if n.ua { 0 } else { n.layer + 1 }, s.spec, *k));
+                if (n.scope == scope || n.ua) && matches(d, i, s, scope) {
+                    o.push((s.pseudo, if n.ua { 0 } else { n.layer + 1 }, s.spec, *k));
                 }
             }
         };
         for a in &e.attrs {
-            match a.0.s() {
-                "id" => {
+            match a.0 {
+                Name::ID => {
                     if let Some(v) = ix.ids.get(&Name::new(&a.1)) {
                         try_(v);
                     }
                 }
-                "class" => {
+                Name::CLASS => {
                     for c in a.1.split_ascii_whitespace() {
                         if let Some(v) = ix.classes.get(&Name::new(c)) {
                             try_(v);
@@ -294,6 +419,9 @@ impl Styler {
                     }
                 }
                 _ => {}
+            }
+            if let Some(v) = ix.attrs.get(&a.0) {
+                try_(v);
             }
         }
         if let Some(v) = ix.tags.get(&e.tag) {
@@ -304,21 +432,18 @@ impl Styler {
             for k in &ix.host {
                 let n = &ix.ents[*k as usize];
                 let s = &n.sel[n.i as usize];
-                if s.pseudo != pseudo {
-                    continue;
-                }
                 let sh = d.ex(i).map_or(0, |x| x.shadow);
                 let sl = s.parts[0].0.iter().any(|x| matches!(x, Sm::Slotted(_)));
                 if (sh != 0 && n.scope == i && !sl && matches(d, i, s, i))
                     || sl && d.n(i).parent == n.scope && n.scope != 0 && matches(d, i, s, n.scope)
                 {
-                    o.push((n.layer + 1, s.spec, *k));
+                    o.push((s.pseudo, n.layer + 1, s.spec, *k));
                 }
             }
         }
         o.sort_unstable();
         o.dedup();
-        o.into_iter().map(|x| x.2).collect()
+        o
     }
     fn inline_decls(&mut self, s: &str) -> Rc<Vec<Decl>> {
         if let Some(d) = self.inline.get(s) {
@@ -337,11 +462,11 @@ impl Styler {
         d: &Dom,
         i: Id,
         parent: &Rc<Style>,
-        scope: Id,
         pseudo: u8,
         parent_box: &Style,
+        found: &[Found],
     ) -> Option<Rc<Style>> {
-        let m = self.collect(d, i, scope, pseudo);
+        let m: Vec<u32> = found.iter().filter(|f| f.0 == pseudo).map(|f| f.3).collect();
         if pseudo > 0 && m.is_empty() {
             return None;
         }
@@ -386,7 +511,7 @@ impl Styler {
                 {
                     hints = attr_hints(d, i);
                 }
-                if let Some(s) = d.attr(i, "style") {
+                if let Some(s) = d.attr_n(i, Name::STYLE) {
                     if !s.is_empty() {
                         let s = s.to_string();
                         inl = Some(self.inline_decls(&s));
@@ -398,13 +523,13 @@ impl Styler {
         let share = hints.is_empty() && inl.is_none() && over.is_none();
         let flexy = matches!(parent_box.display(), K::Flex | K::InlineFlex | K::Grid | K::InlineGrid);
         let key = if share {
-            let mut h = std::collections::hash_map::DefaultHasher::new();
+            let mut h = Quick::default();
             m.hash(&mut h);
             (Rc::as_ptr(parent) as usize).hash(&mut h);
             flexy.hash(&mut h);
             let k = h.finish();
             if let Some(v) = self.cache.get(&k) {
-                if let Some(x) = v.iter().find(|x| x.0 == m && x.1 == Rc::as_ptr(parent) as usize) {
+                if let Some(x) = v.iter().find(|x| x.0[..] == m[..] && x.1 == Rc::as_ptr(parent) as usize) {
                     return Some(x.2.clone());
                 }
             }
@@ -503,7 +628,7 @@ impl Styler {
         };
         let s = Rc::new(s);
         if share {
-            self.cache.entry(key).or_default().push((m, Rc::as_ptr(parent) as usize, s.clone()));
+            self.cache.entry(key).or_default().push((m.into(), Rc::as_ptr(parent) as usize, s.clone()));
         }
         Some(s)
     }
@@ -523,12 +648,16 @@ impl Styler {
         let had = self.animating;
         self.animating = false;
         let h = d.html();
+        self.walking = true;
+        self.above.clear();
         if h != 0 {
             let init = Rc::new(Style::initial());
             for r in d.kid_elems(DOC).collect::<Vec<_>>() {
+                self.above.start(d, r);
                 self.walk(d, r, &init, 0, &init, h);
             }
         }
+        self.walking = false;
         if !self.anims.is_empty() {
             self.anims.retain(|k, v| {
                 v.retain(|a| !a.done || a.fill != "none");
@@ -541,11 +670,12 @@ impl Styler {
         true
     }
     fn walk(&mut self, d: &mut Dom, i: Id, parent: &Rc<Style>, scope: Id, pbox: &Rc<Style>, root: Id) {
-        let mut s = self.compute(d, i, parent, scope, 0, pbox).unwrap();
+        let found = self.collect(d, i, scope);
+        let mut s = self.compute(d, i, parent, 0, pbox, &found).unwrap();
         if i == root {
             self.rem = s.em();
             if s.em() != parent.em() {
-                s = self.compute(d, i, parent, scope, 0, pbox).unwrap();
+                s = self.compute(d, i, parent, 0, pbox, &found).unwrap();
             }
             self.root = s.clone();
         }
@@ -566,7 +696,7 @@ impl Styler {
                                 (3, "input" | "textarea") | (4, _) | (5, _) | (8, "dialog") | (9, "input") | (6 | 7, _)
                             ))
                     {
-                        if let Some(x) = self.compute(d, i, &s, scope, p, &s) {
+                        if let Some(x) = self.compute(d, i, &s, p, &s, &found) {
                             if p > 2 || x.some(P::Content).is_some() {
                                 self.pseudo.insert((i, p), x);
                             }
@@ -588,10 +718,15 @@ impl Styler {
             }
             return;
         }
+        self.above.count(d, i, 1);
+        self.walk_kids(d, i, &s, scope, pbox, root);
+        self.above.count(d, i, -1);
+    }
+    fn walk_kids(&mut self, d: &mut Dom, i: Id, s: &Rc<Style>, scope: Id, pbox: &Rc<Style>, root: Id) {
         let sh = d.ex(i).map_or(0, |x| x.shadow);
         if sh != 0 {
             for k in d.kid_elems(sh).collect::<Vec<_>>() {
-                self.walk(d, k, &s, i, &s, root);
+                self.walk(d, k, s, i, s, root);
             }
             let slotless: Vec<Id> = d.kid_elems(i).filter(|k| flat_parent(d, *k) == 0).collect();
             for k in slotless {
@@ -608,18 +743,18 @@ impl Styler {
                 let pb = if s.display() == K::Contents { pbox.clone() } else { s.clone() };
                 for k in a {
                     if d.elem(k).is_some() {
-                        self.walk(d, k, &s, sc, &pb, root);
+                        self.walk(d, k, s, sc, &pb, root);
                     }
                 }
                 return;
             }
         }
-        let pb = if s.display() == K::Contents { pbox } else { &s };
+        let pb = if s.display() == K::Contents { pbox } else { s };
         let mut c = d.n(i).first;
         while c != 0 {
             let nx = d.n(c).next;
             if d.elem(c).is_some() {
-                self.walk(d, c, &s, scope, pb, root);
+                self.walk(d, c, s, scope, pb, root);
             }
             c = nx;
         }
@@ -646,7 +781,8 @@ impl Styler {
             return ps;
         }
         let sc = self.scope_of(d, i);
-        self.compute(d, i, &ps, sc, 0, &ps).unwrap()
+        let found = self.collect(d, i, sc);
+        self.compute(d, i, &ps, 0, &ps, &found).unwrap()
     }
     pub fn pseudo_of(&mut self, d: &mut Dom, i: Id, p: u8) -> Rc<Style> {
         if let Some(s) = self.pseudo.get(&(i, p)) {
@@ -654,7 +790,8 @@ impl Styler {
         }
         let s = self.style_of(d, i);
         let sc = self.scope_of(d, i);
-        self.compute(d, i, &s, sc, p, &s).unwrap_or_else(|| Rc::new(s.inherit()))
+        let found = self.collect(d, i, sc);
+        self.compute(d, i, &s, p, &s, &found).unwrap_or_else(|| Rc::new(s.inherit()))
     }
 
     // ---- transitions and animations ----
