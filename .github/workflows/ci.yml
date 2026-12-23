@@ -25,20 +25,8 @@ jobs:
         with:
           persist-credentials: false
       - run: rustup toolchain install "$TOOLCHAIN" --profile minimal --component rustfmt,clippy
-      # raster.rs has one hunk that is not formatted yet. Every other file must be.
-      # Delete the filter once it has been formatted.
       - name: rustfmt
-        run: |
-          status=0
-          out=$(cargo "+$TOOLCHAIN" fmt --all -- --check --color=never 2>&1) || status=$?
-          echo "$out"
-          if [ "$status" -eq 0 ]; then exit 0; fi
-          # Pass only if every difference reported is in raster.rs.
-          files=$(printf '%s\n' "$out" | sed -nE 's/^Diff in (.*\.rs):[0-9]+:$/\1/p')
-          if [ -z "$files" ] || printf '%s\n' "$files" | grep -qv '/browser/src/raster\.rs$' ||
-            printf '%s\n' "$out" | grep -q '^error'; then
-            exit "$status"
-          fi
+        run: cargo "+$TOOLCHAIN" fmt --all -- --check
       # Only the groups that point at bugs fail the build; style lints are off.
       - name: clippy
         if: always()
